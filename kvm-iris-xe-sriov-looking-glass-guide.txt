@@ -1,0 +1,276 @@
+================================================================================
+KVM / QEMU WINDOWS 11 GPU PASSTHROUGH (INTEL IRIS XE SR-IOV) & LOOKING GLASS
+Complete Setup Guide, Troubleshooting Log, and Configuration Reference
+Host: Ubuntu 26.10 (Wayland / ZFS) | Hardware: Dell Latitude 7430 (i7-1265U)
+================================================================================
+
+--------------------------------------------------------------------------------
+1. HOST KERNEL & SR-IOV SETUP (UBUNTU 26.10 / INTEL 12TH GEN ALDER LAKE)
+--------------------------------------------------------------------------------
+- CPU: 12th Gen Intel Core i7-1265U (42-bit physical CPU address, 39-bit VT-d IOMMU MGAW)
+- iGPU Device ID: 8086:46a8 (Subsystem: Dell 1028:0b0b)
+- DKMS Driver: strongtz/i915-sriov-dkms
+
+Required Kernel Command-Line Parameters (i915):
+  intel_iommu=on i915.enable_guc=3 i915.max_vfs=7 i915.xelp_enable_ccs=1 module_blacklist=xe
+
+Notes:
+- Use `i915` instead of `xe` on 12th Gen Alder Lake (46a8) for best Windows guest compatibility.
+- `i915.xelp_enable_ccs=1` is mandatory on newer i915-sriov-dkms builds so Windows guest drivers do not fail with Error Code 43.
+- Verify parameters took effect (especially on ZFS/systemd-boot setups):
+    cat /proc/cmdline
+    cat /sys/module/i915/parameters/xelp_enable_ccs
+    cat /sys/module/i915/parameters/max_vfs
+- Verify VF (`00:02.1`) is bound to `vfio-pci`:
+    lspci -nnk -s 00:02.1
+
+--------------------------------------------------------------------------------
+2. FIXING QEMU DMA MAPPING WARNING (-22 INVALID ARGUMENT)
+--------------------------------------------------------------------------------
+Symptom:
+  qemu-system-x86_64: warning: vfio_container_dma_map(..., 0x382000000000, ...) = -22 (Invalid argument)
+
+Cause:
+  The i7-1265U CPU reports 42-bit physical addressing, causing OVMF to map 64-bit PCIe BARs above the 39-bit Intel VT-d IOMMU aperture limit.
+
+Fix (in `<cpu>` section of libvirt XML):
+  <cpu mode='host-passthrough' check='none' migratable='on'>
+    <maxphysaddr mode='passthrough' limit='39'/>
+  </cpu>
+
+Note:
+  `0000:00:02.1: PCI peer-to-peer transactions on BARs are not supported.` is a harmless informational message from `vfio-pci` and can be ignored.
+
+--------------------------------------------------------------------------------
+3. FIXING WINDOWS ERROR CODE 43 ON INTEL IRIS XE SR-IOV VF
+--------------------------------------------------------------------------------
+Root Causes & Solutions:
+1. Guest PCI Bus/Slot Placement:
+   - Intel's Windows graphics driver expects the iGPU at guest `bus='0x00' slot='0x02' function='0x0'`.
+   - Ensure no `pcie-root-port` occupies `slot='0x02'` (move root ports to `slot='0x01'` or `slot='0x05'`).
+2. Hyper-V Enlightenments (Dell Laptop Specific):
+   - Replacing `<hyperv mode='custom'>...</hyperv>` (especially `evmcs`/`avic`) with `<hyperv mode='passthrough'/>` resolves Code 43 on Dell laptops.
+3. Option ROM (`<rom file=.../>`):
+   - Omit `<rom file=.../>` from the `<hostdev>` block on Dell 12th Gen SR-IOV setups; let the host `i915` driver handle GuC/HuC initialization natively.
+4. Windows Guest Driver Version & VBS:
+   - Avoid Dell OEM drivers (e.g., `32.0.101.7092`) and newer broken Intel branches (> `32.0.101.8314`).
+   - Use generic Intel driver `32.0.101.6460` or `32.0.101.8314`.
+   - Ensure Hyper-V, Virtual Machine Platform (WSL2), and Core Isolation -> Memory Integrity (VBS) are disabled inside Windows 11.
+
+--------------------------------------------------------------------------------
+4. CLIPBOARD SHARING & SPICE AUDIO IN VIRT-MANAGER / LOOKING GLASS
+--------------------------------------------------------------------------------
+1. Audio Backend Fix:
+   - Change `<audio id='1' type='none'/>` to `<audio id='1' type='spice'/>` alongside `<sound model='ich9'>`.
+2. Clipboard Sync Requirements:
+   - Keep `<channel type='spicevmc'>` (`com.redhat.spice.0`) and `<graphics type='spice'>` with `<clipboard copypaste='yes'/>`.
+   - Inside Windows 11, install `virtio-win-guest-tools.exe` (includes VirtIO Serial driver `vioserial` and `Spice VDAgent`).
+   - Verify both `spice-vdagentd.exe` (service) and `spice-vdagent.exe` (user tray process) are running.
+   - Note on Ubuntu Wayland: `virt-manager` requires window focus to push clipboard updates; `GDK_BACKEND=x11 virt-manager` can be used if Wayland focus blocks clipboard sync.
+
+--------------------------------------------------------------------------------
+5. LOOKING GLASS SETUP (LOW-LATENCY DISPLAY, INPUT & AUTO-RESIZE)
+--------------------------------------------------------------------------------
+A. Ubuntu 26.10 Host Setup:
+1. Configure `/dev/shm/looking-glass` permissions via `tmpfiles.d`:
+     sudo tee /etc/tmpfiles.d/10-looking-glass.conf << EOF
+     f /dev/shm/looking-glass 0660 $(whoami) kvm -
+     EOF
+     sudo systemd-tmpfiles --create /etc/tmpfiles.d/10-looking-glass.conf
+     sudo usermod -aG kvm $(whoami)
+
+2. Allow shared memory in Ubuntu AppArmor:
+     echo "/dev/shm/looking-glass rw," | sudo tee -a /etc/apparmor.d/local/abstractions/libvirt-qemu
+     sudo systemctl reload apparmor
+
+3. Install `libdecor-0-dev` (optional, for native Wayland window borders if compiling from source):
+     sudo apt install -y libdecor-0-dev
+
+B. Libvirt XML Additions for Looking Glass (`sudo virsh edit win11`):
+1. Add shared memory (`ivshmem`) device (64 MB for 1080p/1440p, 128 MB for 4K):
+     <shmem name='looking-glass'>
+       <model type='ivshmem-plain'/>
+       <size unit='M'>64</size>
+       <address type='pci' domain='0x0000' bus='0x00' slot='0x04' function='0x0'/>
+     </shmem>
+
+2. Bind SPICE to `127.0.0.1:5900` (required for `looking-glass-client` TCP connection):
+     <graphics type='spice' port='5900' autoport='no' listen='127.0.0.1'>
+       <listen type='address' address='127.0.0.1'/>
+       <image compression='off'/>
+       <clipboard copypaste='yes'/>
+     </graphics>
+
+3. Use VirtIO Keyboard & Mouse (`vioinput`) for reliable cursor movement without USB suspend:
+     <input type='mouse' bus='virtio'/>
+     <input type='keyboard' bus='virtio'/>
+
+4. Disable virtual video adapter once Virtual Display Driver + Looking Glass Host are working:
+     <video>
+       <model type='none'/>
+     </video>
+
+C. Windows 11 Guest Setup:
+1. Install Virtual Display Driver (VDD - MikeTheTech / `VirtualDrivers/Virtual-Display-Driver`):
+   - Run `VDD Control.exe` as Administrator -> Install Driver -> Add/Enable Virtual Display.
+   - If using standalone `nefconw.exe` + `MttVDD.inf`:
+       nefconw.exe --create-device-node --class-name Display --class-guid 4d36e968-e325-11ce-bfc1-08002be10318 --hardware-id Root\iddsampledriver
+       nefconw.exe --install-driver --inf-path MttVDD.inf
+   - Press `Win + P` -> Second screen only (or set the Virtual Display as Main Display in Windows Display Settings).
+2. Install `looking-glass-host-setup.exe` (automatically installs the IVSHMEM driver and starts the `Looking Glass (host)` service).
+3. Disable USB Selective Suspend in Windows Power Options if using any USB input devices.
+
+D. Client Configuration & Wayland Window Borders (Dell Latitude 7430):
+- Since Dell Latitude 7430 lacks a dedicated Scroll Lock key (alternative: `Fn + S`), remap the Looking Glass capture/escape key to Right Ctrl (`97`).
+- Under Ubuntu Wayland/GNOME, force XWayland (`WAYLAND_DISPLAY=`) to get standard window title bars and resizable borders.
+
+Create `~/.config/looking-glass/client.ini`:
+  [win]
+  borderless=no
+  autoResize=yes
+
+  [input]
+  escapeKey=97
+
+Launch command (with window borders + auto-resize on Wayland):
+  WAYLAND_DISPLAY= looking-glass-client win:borderless=no win:autoResize=yes
+
+Desktop Shortcut (`~/.local/share/applications/looking-glass.desktop`):
+  [Desktop Entry]
+  Name=Looking Glass (Win11)
+  Exec=env WAYLAND_DISPLAY= looking-glass-client win:borderless=no win:autoResize=yes
+  Type=Application
+  Icon=video-display
+  Categories=System;Emulator;
+
+--------------------------------------------------------------------------------
+6. COMPLETE WORKING LIBVIRT XML REFERENCE (`win11.xml`)
+--------------------------------------------------------------------------------
+<domain type='kvm'>
+  <name>win11</name>
+  <uuid>b07b735c-72ea-4637-8bbe-f1682ebb46a1</uuid>
+  <memory unit='KiB'>8388608</memory>
+  <currentMemory unit='KiB'>8388608</currentMemory>
+  <vcpu placement='static'>4</vcpu>
+  <os firmware='efi'>
+    <type arch='x86_64' machine='pc-q35-11.0'>hvm</type>
+    <firmware>
+      <feature enabled='yes' name='enrolled-keys'/>
+      <feature enabled='yes' name='secure-boot'/>
+    </firmware>
+    <loader readonly='yes' secure='yes' type='pflash' format='raw'>/usr/share/OVMF/OVMF_CODE_4M.ms.fd</loader>
+    <nvram template='/usr/share/OVMF/OVMF_VARS_4M.ms.fd' templateFormat='raw' format='raw'>/var/lib/libvirt/qemu/nvram/win11_VARS.fd</nvram>
+    <boot dev='hd'/>
+    <bootmenu enable='yes'/>
+  </os>
+  <features>
+    <acpi/>
+    <apic/>
+    <hyperv mode='passthrough'/>
+    <smm state='on'/>
+  </features>
+  <cpu mode='host-passthrough' check='none' migratable='on'>
+    <maxphysaddr mode='passthrough' limit='39'/>
+  </cpu>
+  <clock offset='utc'/>
+  <on_poweroff>destroy</on_poweroff>
+  <on_reboot>restart</on_reboot>
+  <on_crash>destroy</on_crash>
+  <devices>
+    <emulator>/usr/bin/qemu-system-x86_64</emulator>
+    <disk type='file' device='disk'>
+      <driver name='qemu' type='qcow2'/>
+      <source file='/var/lib/libvirt/images/win11.qcow2'/>
+      <target dev='sda' bus='sata'/>
+      <address type='drive' controller='0' bus='0' target='0' unit='0'/>
+    </disk>
+    <controller type='usb' index='0' model='qemu-xhci'>
+      <address type='pci' domain='0x0000' bus='0x01' slot='0x00' function='0x0'/>
+    </controller>
+    <controller type='sata' index='0'>
+      <address type='pci' domain='0x0000' bus='0x00' slot='0x1f' function='0x2'/>
+    </controller>
+    <controller type='pci' index='0' model='pcie-root'/>
+    <controller type='pci' index='1' model='pcie-root-port'>
+      <model name='pcie-root-port'/>
+      <target chassis='1' port='0x8'/>
+      <address type='pci' domain='0x0000' bus='0x00' slot='0x01' function='0x0' multifunction='on'/>
+    </controller>
+    <controller type='pci' index='2' model='pcie-root-port'>
+      <model name='pcie-root-port'/>
+      <target chassis='2' port='0x9'/>
+      <address type='pci' domain='0x0000' bus='0x00' slot='0x01' function='0x1'/>
+    </controller>
+    <controller type='pci' index='3' model='pcie-root-port'>
+      <model name='pcie-root-port'/>
+      <target chassis='3' port='0xa'/>
+      <address type='pci' domain='0x0000' bus='0x00' slot='0x01' function='0x2'/>
+    </controller>
+    <controller type='pci' index='4' model='pcie-root-port'>
+      <model name='pcie-root-port'/>
+      <target chassis='4' port='0xb'/>
+      <address type='pci' domain='0x0000' bus='0x00' slot='0x01' function='0x3'/>
+    </controller>
+    <controller type='pci' index='5' model='pcie-to-pci-bridge'>
+      <model name='pcie-pci-bridge'/>
+      <address type='pci' domain='0x0000' bus='0x04' slot='0x00' function='0x0'/>
+    </controller>
+    <controller type='pci' index='6' model='pcie-root-port'>
+      <model name='pcie-root-port'/>
+      <target chassis='6' port='0xc'/>
+      <address type='pci' domain='0x0000' bus='0x00' slot='0x01' function='0x4'/>
+    </controller>
+    <controller type='pci' index='7' model='pcie-root-port'>
+      <model name='pcie-root-port'/>
+      <target chassis='7' port='0xd'/>
+      <address type='pci' domain='0x0000' bus='0x00' slot='0x01' function='0x5'/>
+    </controller>
+    <controller type='virtio-serial' index='0'>
+      <address type='pci' domain='0x0000' bus='0x07' slot='0x00' function='0x0'/>
+    </controller>
+    <interface type='bridge'>
+      <mac address='52:54:00:49:c4:0d'/>
+      <source bridge='br-wifi'/>
+      <model type='virtio'/>
+      <address type='pci' domain='0x0000' bus='0x03' slot='0x00' function='0x0'/>
+    </interface>
+    <channel type='spicevmc'>
+      <target type='virtio' name='com.redhat.spice.0'/>
+      <address type='virtio-serial' controller='0' bus='0' port='1'/>
+    </channel>
+    <input type='mouse' bus='virtio'/>
+    <input type='keyboard' bus='virtio'/>
+    <tpm model='tpm-crb'>
+      <backend type='emulator' version='2.0'/>
+    </tpm>
+    <graphics type='spice' port='5900' autoport='no' listen='127.0.0.1'>
+      <listen type='address' address='127.0.0.1'/>
+      <image compression='off'/>
+      <clipboard copypaste='yes'/>
+      <gl enable='no'/>
+    </graphics>
+    <sound model='ich9'>
+      <address type='pci' domain='0x0000' bus='0x00' slot='0x1b' function='0x0'/>
+    </sound>
+    <audio id='1' type='spice'/>
+    <video>
+      <model type='none'/>
+    </video>
+    <hostdev mode='subsystem' type='pci' managed='yes'>
+      <source>
+        <address domain='0x0000' bus='0x00' slot='0x02' function='0x1'/>
+      </source>
+      <address type='pci' domain='0x0000' bus='0x00' slot='0x02' function='0x0'/>
+    </hostdev>
+    <shmem name='looking-glass'>
+      <model type='ivshmem-plain'/>
+      <size unit='M'>64</size>
+      <address type='pci' domain='0x0000' bus='0x00' slot='0x04' function='0x0'/>
+    </shmem>
+    <watchdog model='itco' action='reset'/>
+    <memballoon model='virtio'>
+      <address type='pci' domain='0x0000' bus='0x02' slot='0x00' function='0x0'/>
+    </memballoon>
+  </devices>
+</domain>
+================================================================================
